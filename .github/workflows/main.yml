@@ -32,7 +32,7 @@ jobs:
       URL: https://ratehawk.laratest-app.com
       PHP: /opt/cpanel/ea-php82/root/usr/bin/php
       # 'true' = TEST: rsync --dry-run, uploads and changes nothing. 'false' = real deploy.
-      DRY_RUN: 'true'
+      DRY_RUN: 'false'
 
     steps:
       - name: 🚚 Get latest code
