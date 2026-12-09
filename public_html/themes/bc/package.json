@@ -12,5 +12,8 @@
         "sass": "^1.53.0",
         "sass-loader": "12.1.0"
     },
-    "dependencies": {}
+    "dependencies": {},
+    "resolutions": {
+        "websocket-driver": "0.8.3"
+    }
 }
