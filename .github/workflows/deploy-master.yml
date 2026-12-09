@@ -81,6 +81,7 @@ jobs:
           fi
           # jailshell has no MySQL socket: reach MySQL over TCP (overrides DB_HOST=localhost in .env)
           ssh deploy "cd '$APP' && export DB_HOST=127.0.0.1 && $PHP artisan migrate --force && $PHP artisan optimize:clear"
-          code=$(curl -s -o /dev/null -m 30 -w '%{http_code}' "$URL/")
+          # Checked from the server itself: Cloudflare answers 403 to GitHub runner IPs.
+          code=$(ssh deploy "curl -s -o /dev/null -m 30 -w '%{http_code}' --resolve '${URL#https://}:443:$HOST' '$URL/'")
           echo "Deployed -> $URL (HTTP $code)"
           case "$code" in 2*|3*) ;; *) echo "::error::$URL answered HTTP $code after deploy"; exit 1 ;; esac
