@@ -1,20 +1,86 @@
+name: 🚀 Deploy website on push MASTER
+# master -> LIVE https://rezervo24.com (whm01, cPanel user rezervo24) over SSH + rsync.
+# Replaces the old FTP deploy (SamKirkland/FTP-Deploy-Action).
+# Secret: SSH_PRIVATE_KEY = the restricted deploy key of rezervo24
+#   (whm01 /root/deploy-keys/rezervo24.key, comment github-actions-rezervo24-2026-11-02).
+# The docroot is the app root (/home/rezervo24/public_html): index.php, .htaccess (cPanel PHP 8.2 handler),
+# .user.ini and php.ini live only on the server.
+# Uploads only files whose content changed; nothing is deleted on the server.
+# Never touches .env, storage/, public/storage, bootstrap/cache, vendor/ on the server.
+
 on:
   push:
     branches:
       - master
-name: 🚀 Deploy website on push MASTER
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-master
+  cancel-in-progress: false
+
 jobs:
   deploy-master:
     name: 🎉 Deploy to Master Server
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
+    env:
+      HOST: 37.120.176.52
+      FP: SHA256:MyG5mfBzP4odsVj5pwzbjRtT0GT/5F807Y1xr5tnhu4
+      USR: rezervo24
+      APP: /home/rezervo24/public_html
+      URL: https://rezervo24.com
+      PHP: /opt/cpanel/ea-php82/root/usr/bin/php
+      # 'true' = TEST: rsync --dry-run + migrate:status, uploads and changes nothing. 'false' = real deploy.
+      DRY_RUN: 'false'
+
     steps:
       - name: 🚚 Get latest code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+
+      - name: 🔑 SSH
+        env:
+          KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          [ -n "$KEY" ] || { echo "::error::Missing secret SSH_PRIVATE_KEY"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          # Accepts the key as a PEM block or as one base64 line (base64 -w0 key).
+          B='-----BEGIN OPENSSH PRIVATE'' KEY-----'; E='-----END OPENSSH PRIVATE'' KEY-----'
+          if printf '%s' "$KEY" | grep -q 'BEGIN OPENSSH PRIVATE KEY'; then
+            body=$(printf '%s' "$KEY" | sed -e "s/$B//" -e "s/$E//" | tr -d ' \t\r\n')
+            { echo "$B"; printf '%s\n' "$body" | fold -w 70; echo "$E"; } > ~/.ssh/id_ed25519
+          else
+            printf '%s' "$KEY" | tr -d ' \t\r\n' | base64 -d > ~/.ssh/id_ed25519 2>/dev/null || true
+          fi
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keygen -y -f ~/.ssh/id_ed25519 >/dev/null || { echo "::error::SSH_PRIVATE_KEY is not a valid key"; exit 1; }
+          ssh-keyscan -T 15 -t ed25519 "$HOST" > ~/.ssh/known_hosts 2>/dev/null || true
+          [ "$(ssh-keygen -lf ~/.ssh/known_hosts -E sha256 | cut -d' ' -f2)" = "$FP" ] || { echo "::error::Host key mismatch"; exit 1; }
+          printf 'Host deploy\n  HostName %s\n  User %s\n  BatchMode yes\n  ServerAliveInterval 30\n' "$HOST" "$USR" > ~/.ssh/config
+          ssh deploy "test -f '$APP/.env' || { echo '::error::$APP/.env missing'; exit 1; }; $PHP -v | head -1"
 
       - name: 📂 Sync files to Master Server
-        uses: SamKirkland/FTP-Deploy-Action@v4.3.4
-        with:
-          server: 37.120.176.52
-          username: ${{ secrets.ftp_uresname_real }}
-          password: ${{ secrets.ftp_password_real }}
-          server-dir: /public_html/
+        run: |
+          if [ "$DRY_RUN" = true ]; then N='--dry-run --stats'; echo "TEST: nothing is uploaded"; else N=''; fi
+          rsync -azc --itemize-changes $N \
+            --exclude='.git*' --exclude='.github/' --exclude='node_modules/' --exclude='/vendor/' \
+            --exclude='.env' --exclude='.env.*' --exclude='/storage/' --exclude='/public/storage' \
+            --exclude='/bootstrap/cache/*' --exclude='.ftp-deploy-sync-state.json' \
+            --exclude='/.htaccess' --exclude='/index.php' --exclude='/php.ini' --exclude='/.user.ini' \
+            --exclude='/.well-known/' --exclude='/error_log' \
+            ./ "deploy:$APP/" > /tmp/rsync.log
+          grep -v '^\.' /tmp/rsync.log || echo "no file changes"
+
+      - name: 🗄️ Migrate + clear cache
+        run: |
+          if [ "$DRY_RUN" = true ]; then
+            ssh deploy "cd '$APP' && export DB_HOST=127.0.0.1 && $PHP artisan --version && $PHP artisan migrate:status | tail -n 8"
+            echo "TEST: migrate and optimize:clear skipped"; exit 0
+          fi
+          # jailshell has no MySQL socket: reach MySQL over TCP (overrides DB_HOST=localhost in .env)
+          ssh deploy "cd '$APP' && export DB_HOST=127.0.0.1 && $PHP artisan migrate --force && $PHP artisan optimize:clear"
+          code=$(curl -s -o /dev/null -m 30 -w '%{http_code}' "$URL/")
+          echo "Deployed -> $URL (HTTP $code)"
+          case "$code" in 2*|3*) ;; *) echo "::error::$URL answered HTTP $code after deploy"; exit 1 ;; esac
