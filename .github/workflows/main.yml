@@ -1,20 +1,83 @@
+name: 🚀 Deploy website on push
+# main -> https://ratehawk.laratest-app.com (whms01, user laratestapp) over SSH + rsync.
+# Replaces the old FTP deploy (SamKirkland/FTP-Deploy-Action).
+# Secret: LARATEST_SSH_KEY = the restricted key of laratestapp made for this repo
+#   (whms01 /root/deploy-keys/mjellma-laratest.key, comment github-actions-mjellma-laratest-2026-12-09).
+# The docroot is the app root: index.php, .htaccess (cPanel PHP 8.2 handler) and php.ini live only on the server.
+# Uploads only files whose content changed; nothing is deleted on the server.
+# Never touches .env, storage/, public/storage, bootstrap/cache, vendor/, node_modules/ on the server.
+
 on:
   push:
     branches:
       - main
-name: 🚀 Deploy website on push
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
 jobs:
   web-deploy:
     name: 🎉 Deploy
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    env:
+      HOST: 89.38.128.81
+      FP: SHA256:o+Y+QszZip/RHbLWaW3QxLWw/ATD3vNn2GEBoIx7yIo
+      APP: /home/laratestapp/public_html/ratehawk.laratest-app.com
+      URL: https://ratehawk.laratest-app.com
+      PHP: /opt/cpanel/ea-php82/root/usr/bin/php
+      # 'true' = TEST: rsync --dry-run, uploads and changes nothing. 'false' = real deploy.
+      DRY_RUN: 'true'
+
     steps:
       - name: 🚚 Get latest code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+
+      - name: 🔑 SSH
+        env:
+          KEY: ${{ secrets.LARATEST_SSH_KEY }}
+        run: |
+          [ -n "$KEY" ] || { echo "::error::Missing secret LARATEST_SSH_KEY"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          # Accepts the key as a PEM block or as one base64 line (base64 -w0 key).
+          B='-----BEGIN OPENSSH PRIVATE'' KEY-----'; E='-----END OPENSSH PRIVATE'' KEY-----'
+          if printf '%s' "$KEY" | grep -q 'BEGIN OPENSSH PRIVATE KEY'; then
+            body=$(printf '%s' "$KEY" | sed -e "s/$B//" -e "s/$E//" | tr -d ' \t\r\n')
+            { echo "$B"; printf '%s\n' "$body" | fold -w 70; echo "$E"; } > ~/.ssh/id_ed25519
+          else
+            printf '%s' "$KEY" | tr -d ' \t\r\n' | base64 -d > ~/.ssh/id_ed25519 2>/dev/null || true
+          fi
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keygen -y -f ~/.ssh/id_ed25519 >/dev/null || { echo "::error::LARATEST_SSH_KEY is not a valid key"; exit 1; }
+          ssh-keyscan -T 15 -t ed25519 "$HOST" > ~/.ssh/known_hosts 2>/dev/null || true
+          [ "$(ssh-keygen -lf ~/.ssh/known_hosts -E sha256 | cut -d' ' -f2)" = "$FP" ] || { echo "::error::Host key mismatch"; exit 1; }
+          printf 'Host deploy\n  HostName %s\n  User laratestapp\n  BatchMode yes\n  ServerAliveInterval 30\n' "$HOST" > ~/.ssh/config
+          ssh deploy "test -f '$APP/.env' || { echo '::error::$APP/.env missing'; exit 1; }; $PHP -v | head -1"
 
       - name: 📂 Sync files
-        uses: SamKirkland/FTP-Deploy-Action@v4.3.4
-        with:
-          server: 89.38.128.81
-          username: ${{ secrets.ftp_uresname }}
-          password: ${{ secrets.ftp_password }}
-          server-dir: /public_html/ratehawk.laratest-app.com/
+        run: |
+          if [ "$DRY_RUN" = true ]; then N='--dry-run --stats'; echo "TEST: nothing is uploaded"; else N=''; fi
+          rsync -azc --itemize-changes $N \
+            --exclude='.git*' --exclude='.github/' --exclude='node_modules/' --exclude='/vendor/' \
+            --exclude='.env' --exclude='.env.*' --exclude='/storage/' --exclude='/public/storage' \
+            --exclude='/bootstrap/cache/*' --exclude='.ftp-deploy-sync-state.json' \
+            --exclude='/.htaccess' --exclude='/index.php' --exclude='/php.ini' --exclude='/.user.ini' \
+            --exclude='/error_log' \
+            ./ "deploy:$APP/" > /tmp/rsync.log
+          grep -v '^\.' /tmp/rsync.log || echo "no file changes"
+
+      - name: 🗄️ Migrate + clear cache
+        run: |
+          if [ "$DRY_RUN" = true ]; then
+            ssh deploy "cd '$APP' && $PHP artisan --version && $PHP artisan migrate:status | tail -n 8"
+            echo "TEST: migrate and optimize:clear skipped"; exit 0
+          fi
+          ssh deploy "cd '$APP' && $PHP artisan migrate --force && $PHP artisan optimize:clear"
+          code=$(curl -s -o /dev/null -m 30 -w '%{http_code}' "$URL/")
+          echo "Deployed -> $URL (HTTP $code)"
+          case "$code" in 2*|3*) ;; *) echo "::error::$URL answered HTTP $code after deploy"; exit 1 ;; esac
