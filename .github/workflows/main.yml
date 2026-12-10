@@ -78,6 +78,7 @@ jobs:
             echo "TEST: migrate and optimize:clear skipped"; exit 0
           fi
           ssh deploy "cd '$APP' && $PHP artisan migrate --force && $PHP artisan optimize:clear"
-          code=$(curl -s -o /dev/null -m 30 -w '%{http_code}' "$URL/")
+          # Checked from the server itself: Cloudflare answers 403 to GitHub runner IPs.
+          code=$(ssh deploy "curl -s -o /dev/null -m 30 -w '%{http_code}' --resolve '${URL#https://}:443:$HOST' '$URL/'")
           echo "Deployed -> $URL (HTTP $code)"
           case "$code" in 2*|3*) ;; *) echo "::error::$URL answered HTTP $code after deploy"; exit 1 ;; esac
